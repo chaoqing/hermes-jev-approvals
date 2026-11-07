@@ -91,6 +91,45 @@ _ROUTES = {
 # The TypeSafe host is derived from the endpoint default rather than repeated.
 _TYPESAFE_HOST = (urllib.parse.urlparse(DEFAULT_BASE_URL).hostname or "").lower()
 
+# Cloudflare is not a byte-identical passthrough of the TypeSafe API: AIG/Workers AI runs
+# Jev in the Workers AI runtime, so `.../accounts/{id}/ai/run` demands the request inside
+# an `{model, input:{...}}` envelope, requires binding to a gateway via the
+# `cf-aig-gateway-id` header (a credential routing AIG cannot derive from the URL), and
+# wraps the typed answer in `{result: ...}` — async jobs nest `{state, result: ...}` once
+# more. Everything inside `input`/`result` is the identical System One contract; only the
+# envelope differs, so the dialect is detected from the endpoint shape, not a config switch.
+_CLOUDFLARE_HOST = "cloudflare.com"
+_CLOUDFLARE_RUN_SUFFIX = "/ai/run"
+# Workers AI serves Jev under one always-current catalog alias.
+_CLOUDFLARE_DEFAULT_MODEL = "typesafe/jev"
+
+
+def _is_cloudflare_run(base_url: str) -> bool:
+    """True when base_url names a Cloudflare AI-run decision endpoint."""
+    parsed = urllib.parse.urlparse(base_url or "")
+    return (_host_matches((parsed.hostname or "").lower(), _CLOUDFLARE_HOST)
+            and parsed.path.rstrip("/").endswith(_CLOUDFLARE_RUN_SUFFIX))
+
+
+def _wrap_cloudflare(body: Dict[str, Any]) -> Dict[str, Any]:
+    """TypeSafe-native decision body -> Workers AI /ai/run envelope."""
+    model = body.get("model")
+    rest = {k: v for k, v in body.items() if k != "model"}
+    return {"model": model, "input": rest}
+
+
+def _unwrap_cloudflare(data: Any) -> Any:
+    """Undo `{success, result}` and async `{state, result}` nesting. Unwraps only when the
+    inner object really carries an answers dict, so error shapes pass through untouched
+    (and fail closed in the caller exactly like any other unreadable response)."""
+    if isinstance(data, dict) and "answers" not in data and isinstance(data.get("result"), dict):
+        inner = data["result"]
+        if "state" in inner and isinstance(inner.get("result"), dict):
+            inner = inner["result"]
+        if isinstance(inner.get("answers"), dict):
+            return inner
+    return data
+
 # The command text leaves this machine. Cap it so a heredoc or a generated pipeline cannot
 # produce an unbounded request body on exactly the long commands where judgement matters,
 # and mark the cut so the model sees truncation rather than inferring a complete command.
@@ -112,7 +151,7 @@ _LOG_NAME = "jev-approval-decisions.jsonl"
 _LOG_MAX_BYTES = int(os.environ.get("JEV_APPROVAL_LOG_MAX_BYTES") or 4_000_000)
 _POLICY_VERSION = "jev-approval-rules/1"
 _REQUEST_ID_HEADERS = ("x-typesafe-request-id", "x-generation-id",
-                       "request-id", "x-request-id")
+                       "request-id", "x-request-id", "cf-ray")
 
 
 def _fingerprint(text: str) -> Optional[str]:
@@ -490,6 +529,12 @@ def _post(base_url: str, body: Dict[str, Any], timeout: float) -> Dict[str, Any]
     base_url = _validated_base_url(base_url)
     endpoint, _, _ = _route_for(base_url)
     url = base_url.rstrip("/") + endpoint if endpoint else base_url
+    cloudflare = _is_cloudflare_run(base_url)
+    # AIG binds a call to a gateway only through this header; the URL alone does not
+    # select BYOK, logs or policies. Read per call so config edits apply without restart.
+    gateway_id = str(_setting("gateway_id", "") or "").strip() if cloudflare else ""
+    if cloudflare:
+        body = _wrap_cloudflare(body)
     data = json.dumps(body).encode()
     key = _api_key(base_url)
     deadline = time.monotonic() + min(_DEADLINE_S, max(timeout, 5.0))
@@ -506,10 +551,14 @@ def _post(base_url: str, body: Dict[str, Any], timeout: float) -> Dict[str, Any]
         }
         if key:
             headers["Authorization"] = f"Bearer {key}"
+        if gateway_id:
+            headers["cf-aig-gateway-id"] = gateway_id
         req = urllib.request.Request(url, data=data, headers=headers)
         try:
             with _urlopen(req, min(timeout, remaining)) as resp:
                 payload = json.load(resp)
+                if cloudflare:
+                    payload = _unwrap_cloudflare(payload)
                 if isinstance(payload, dict):
                     payload[_TRANSPORT_KEY] = {
                         "attempts": attempt,
@@ -860,7 +909,10 @@ class JevClient:
         self.is_closed = True
 
     def _default_model(self) -> str:
-        """The route's own default: OpenRouter namespaces Jev under `~typesafe/`."""
+        """The route's own default: OpenRouter namespaces Jev under `~typesafe/`,
+        Cloudflare serves a single catalog alias, TypeSafe a rolling version alias."""
+        if _is_cloudflare_run(self.base_url):
+            return _CLOUDFLARE_DEFAULT_MODEL
         endpoint, _, _ = _route_for(self.base_url)
         return "~typesafe/jev-latest" if endpoint == "/decisions" else "jev-latest"
 
@@ -877,7 +929,8 @@ class JevClient:
         if not model_id or model_id in ("auto", PROVIDER_NAME, "jev", "jev-approval"):
             model_id = self._default_model()
         started = time.monotonic()
-        row = _audit_row(route=_route_for(self.base_url)[0], model_requested=model_id)
+        row = _audit_row(route="cloudflare-ai-run" if _is_cloudflare_run(self.base_url)
+                         else _route_for(self.base_url)[0], model_requested=model_id)
         try:
             if stream:
                 raise RuntimeError(

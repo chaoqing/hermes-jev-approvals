@@ -194,6 +194,35 @@ For anonymous upstream access, omit the `plugins` block. A custom host uses only
 configured `key_env`; it never inherits TypeSafe or OpenRouter credentials. The custom `base_url`
 is used exactly as written, with no hidden suffix.
 
+### Cloudflare AI Gateway / Workers AI
+
+Cloudflare hosts Jev but not as a passthrough of the TypeSafe API: it runs in the Workers
+AI runtime, whose `/ai/run` endpoint demands the request inside an `{model, input:{...}}`
+envelope, requires the gateway slug in a `cf-aig-gateway-id` header (the URL alone selects
+neither BYOK nor logging), and wraps the answer in `result` — async jobs nest `result`
+once more. The provider detects this dialect from the endpoint shape (`*.cloudflare.com`
+host, path ending `/ai/run`) and translates the envelope transparently; the decision
+contract inside is unchanged. Set `key_env` to a variable holding your **Cloudflare API
+token** and `gateway_id` to the AIG slug:
+
+```yaml
+auxiliary:
+  approval:
+    provider: typesafe-jev
+    model: typesafe/jev          # Cloudflare serves this one always-current alias
+    base_url: https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/run
+
+plugins:
+  entries:
+    jev-approvals:
+      settings:
+        key_env: CF_API_TOKEN    # Bearer token for api.cloudflare.com
+        gateway_id: my-gateway   # sent as cf-aig-gateway-id; omit to bypass AIG binding
+```
+
+`CF_API_TOKEN=...` goes in the environment or `~/.hermes/.env` like any other key. Without
+`gateway_id` the call runs as plain Workers AI (your account, no gateway logs/policies).
+
 ## Decision log
 
 Each success or failure is appended to:

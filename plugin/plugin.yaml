@@ -22,3 +22,6 @@ config_schema:
   key_env:
     type: string
     description: "Optional environment variable holding the API key sent to a custom Jev decision endpoint; omit it for an anonymous upstream request. For a known aggregator it overrides the preset variable; OpenRouter otherwise uses OPENROUTER_API_KEY."
+  gateway_id:
+    type: string
+    description: "Cloudflare AI Gateway only (a base_url on api.cloudflare.com whose path ends in /ai/run): the gateway slug sent as the cf-aig-gateway-id header, which binds the call to that gateway's BYOK credential, logs and policies. Ignored for every other host. The key for this endpoint comes from key_env (e.g. CF_API_TOKEN)."
