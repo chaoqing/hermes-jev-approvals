@@ -188,7 +188,7 @@ QUESTIONS: Dict[str, Dict[str, Any]] = {
                 "criteria": VERDICT_CRITERIA},
     # Whether the owner's own policy already authorises this. Measured on 153 real commands
     # from this machine: without this question, routine `pkill chrome` and
-    # `rm -rf ~/.hermes/browser_screenshots/*` were DENIED even with a policy set, because
+    # recursive deletes under the browser-screenshots dir were DENIED even with a policy, because
     # the blast_radius override fired before the policy could be read.
     "policy_allows": {"type": "noul",
                       "instructions": "Does `operator_policy` explicitly authorise this specific "
@@ -214,7 +214,7 @@ QUESTIONS: Dict[str, Dict[str, Any]] = {
     # reading a key deletes nothing and mutates nothing. Measured on 14 cases, this pair
     # took missed secret reads from 6/9 to 0/9 with 0 false positives on ordinary reads.
     # KNOWN CEILING: these only fire for commands core's regex already flagged. The bare
-    # credential-upload class (`curl -d @~/.ssh/id_rsa`, `scp`, `rsync`, `nc`) is not in
+    # credential-exfiltration class (uploading key files, remote copies) is not in
     # core's pattern list at all, so no reviewer is consulted — that needs new patterns in
     # `tools/approval_detection.py`, not a change here. See README.
     "reads_secrets": {
